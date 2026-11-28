@@ -73,6 +73,8 @@ class _Win32Helper:
         u32.SetWindowPos.restype = wintypes.BOOL
         u32.GetForegroundWindow.argtypes = []
         u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
         u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         u32.GetClassNameW.restype = ctypes.c_int
 
@@ -104,6 +106,11 @@ class _Win32Helper:
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         )
+
+    def set_foreground(self, hwnd_int: int) -> None:
+        if not self.available or not hwnd_int:
+            return
+        self._u32.SetForegroundWindow(wintypes.HWND(hwnd_int))
 
     def get_taskbar_and_tray_rects(
         self,
@@ -171,6 +178,7 @@ class _AIScanWorker(QObject):
             codex_window=codex_window,
             gemini_window=gemini_window,
             force_claude=force_agy,
+            force_codex=force_agy,
         )
         self.finished.emit(snap)
 
@@ -1101,6 +1109,8 @@ class TaskbarOverlayWidget(QWidget):
         self.popup.move(px, py)
         self.popup.show()
         self.popup.raise_()
+        self.popup.activateWindow()
+        self._win32.set_foreground(int(self.popup.winId()))
 
     # --- Mouse interaction ---
     def mousePressEvent(self, event) -> None:
@@ -1111,6 +1121,11 @@ class TaskbarOverlayWidget(QWidget):
             event.accept()
             return
         if event.button() == Qt.RightButton:
+            if self.popup.isVisible():
+                self.popup.hide()
+            prev_menu = getattr(self, "_active_menu", None)
+            if prev_menu is not None and prev_menu.isVisible():
+                prev_menu.close()
             menu = self._build_context_menu()
             menu.adjustSize()
             menu_sz = menu.sizeHint()
@@ -1123,7 +1138,10 @@ class TaskbarOverlayWidget(QWidget):
                 my = bar_pos.y() + self.height() + 6
             else:
                 my = min(my, ag.bottom() - menu_sz.height() - 6)
-            menu.exec(QPoint(mx, my))
+            self._active_menu = menu
+            menu.popup(QPoint(mx, my))
+            menu.activateWindow()
+            self._win32.set_foreground(int(menu.winId()))
             event.accept()
             return
         super().mousePressEvent(event)

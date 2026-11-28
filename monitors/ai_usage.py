@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import antigravity_usage, claude_usage
+from . import antigravity_usage, claude_usage, codex_usage
 
 
 @dataclass
@@ -766,6 +766,8 @@ class AIUsageMonitor:
         gemini_window: str | None = None,
         force_claude: bool = False,
         include_claude_oauth: bool = True,
+        force_codex: bool = False,
+        include_codex_rpc: bool | None = None,
     ) -> AIUsageSnapshot:
         now = now_ts if now_ts is not None else time.time()
         c_start = _window_start_ts(claude_window or time_window, now)
@@ -782,6 +784,37 @@ class AIUsageMonitor:
         claude_stats = self._scan_claude(c_root, cutoff_mtime, c_start, now)
         codex_stats = self._scan_codex(x_root, cutoff_mtime, x_start, now)
         gemini_stats = self._scan_gemini(g_root, cutoff_mtime, g_start, now)
+
+        if include_codex_rpc is None:
+            include_codex_rpc = include_agy
+
+        if include_codex_rpc:
+            codex_snap = codex_usage.snapshot(force=force_codex)
+            if codex_snap.get("available"):
+                x_metrics = codex_snap.get("metrics") or {}
+                x_resets = codex_snap.get("resets") or {}
+                x_labels = codex_snap.get("labels") or {}
+                codex_stats.rate_limit_source = "codex_rpc"
+                codex_stats.log_dir_exists = True
+                codex_stats.rate_limit_stale = bool(codex_snap.get("stale", False))
+                if "5h" in x_metrics:
+                    codex_stats.rate_limit_percent = max(0.0, min(100.0, float(x_metrics["5h"])))
+                    codex_stats.rate_limit_label = str(x_labels.get("5h") or "5h 한도")
+                else:
+                    codex_stats.rate_limit_percent = None
+                if "5h" in x_resets:
+                    codex_stats.rate_limit_resets_at = float(x_resets["5h"])
+                elif "5h" not in x_metrics:
+                    codex_stats.rate_limit_resets_at = None
+
+                if "7d" in x_metrics:
+                    codex_stats.rate_limit_7d_percent = max(0.0, min(100.0, float(x_metrics["7d"])))
+                else:
+                    codex_stats.rate_limit_7d_percent = None
+                if "7d" in x_resets:
+                    codex_stats.rate_limit_7d_resets_at = float(x_resets["7d"])
+                elif "7d" not in x_metrics:
+                    codex_stats.rate_limit_7d_resets_at = None
 
         if include_claude_oauth:
             claude_snap = claude_usage.snapshot(claude_dir=claude_dir, force=force_claude)

@@ -17,7 +17,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from config import AppConfig, load_config, save_config
-from monitors import antigravity_usage, claude_usage
+from monitors import antigravity_usage, claude_usage, codex_usage
 from monitors.ai_usage import AIUsageMonitor, format_tokens
 from monitors.reset_bell import ResetBellMonitor
 from monitors.system_monitor import SystemMonitor
@@ -1010,6 +1010,128 @@ class TestHeadlessUI(unittest.TestCase):
             widget.deleteLater()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.assertIsNotNone(app)
+
+
+class TestCodexRpcUsage(unittest.TestCase):
+    def setUp(self) -> None:
+        codex_usage.reset_cache()
+
+    def tearDown(self) -> None:
+        codex_usage.reset_cache()
+
+    def test_parse_rate_limits_result_prefers_codex_and_handles_expiry(self) -> None:
+        now = 1_795_700_000.0
+        result = {
+            "rateLimitsByLimitId": {
+                "codex_other": {
+                    "primary": {"usedPercent": 99, "windowDurationMins": 300, "resetsAt": now + 1000},
+                },
+                "codex": {
+                    "primary": {"usedPercent": 24, "windowDurationMins": 300, "resetsAt": now + 3600},
+                    "secondary": {"usedPercent": 61, "windowDurationMins": 10080, "resetsAt": now + 86400},
+                },
+            },
+            "rateLimits": {
+                "primary": {"usedPercent": 88, "windowDurationMins": 300, "resetsAt": now + 1000},
+            },
+        }
+        metrics, resets, labels = codex_usage.parse_rate_limits_result(result, now_ts=now)
+        self.assertAlmostEqual(metrics["5h"], 24.0, places=2)
+        self.assertAlmostEqual(metrics["7d"], 61.0, places=2)
+        self.assertAlmostEqual(resets["5h"], now + 3600, places=1)
+        self.assertAlmostEqual(resets["7d"], now + 86400, places=1)
+        self.assertEqual(labels["5h"], "5h 한도")
+
+        # Expired resetsAt resets usedPercent to 0.0
+        expired_res = {
+            "rateLimits": {
+                "primary": {"usedPercent": 77, "windowDurationMins": 10080, "resetsAt": now - 10},
+            }
+        }
+        m2, _, _ = codex_usage.parse_rate_limits_result(expired_res, now_ts=now)
+        self.assertEqual(m2["7d"], 0.0)
+
+    def test_child_env_filters_secrets(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OPENAI_API_KEY": "sk-secret",
+                "ANTHROPIC_API_KEY": "sk-ant-secret",
+                "PATH": os.environ.get("PATH", ""),
+            },
+            clear=False,
+        ):
+            env = codex_usage._child_env()
+            self.assertNotIn("OPENAI_API_KEY", env)
+            self.assertNotIn("ANTHROPIC_API_KEY", env)
+            self.assertIn("PATH", env)
+
+    def test_snapshot_caching_force_and_stale_fallback(self) -> None:
+        now = time.time()
+        rpc_ok = {
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "primary": {"usedPercent": 15.0, "windowDurationMins": 300, "resetsAt": now + 1800},
+                    "secondary": {"usedPercent": 42.0, "windowDurationMins": 10080, "resetsAt": now + 86400},
+                }
+            }
+        }
+        with mock.patch.object(codex_usage, "find_codex", return_value="codex.exe"), mock.patch.object(
+            codex_usage, "_query_codex_rpc", side_effect=RuntimeError("boom")
+        ) as rpc_mock:
+            cold_fail = codex_usage.snapshot()
+            self.assertFalse(cold_fail["available"])
+            self.assertTrue(cold_fail["stale"])
+
+            rpc_mock.side_effect = None
+            rpc_mock.return_value = rpc_ok
+            ok = codex_usage.snapshot(force=True)
+            self.assertTrue(ok["available"])
+            self.assertFalse(ok["stale"])
+            self.assertAlmostEqual(ok["metrics"]["5h"], 15.0, places=2)
+            self.assertAlmostEqual(ok["metrics"]["7d"], 42.0, places=2)
+            calls_after_ok = rpc_mock.call_count
+
+            # Cached within 15s
+            cached = codex_usage.snapshot(force=False)
+            self.assertEqual(rpc_mock.call_count, calls_after_ok)
+            self.assertEqual(cached["metrics"], ok["metrics"])
+
+            # Failure preserves stale cache
+            rpc_mock.side_effect = TimeoutError("timeout")
+            stale = codex_usage.snapshot(force=True)
+            self.assertTrue(stale["available"])
+            self.assertTrue(stale["stale"])
+            self.assertAlmostEqual(stale["metrics"]["5h"], 15.0, places=2)
+
+    def test_ai_usage_monitor_integrates_codex_rpc(self) -> None:
+        now = time.time()
+        fake_codex = {
+            "engine": "codex",
+            "metrics": {"5h": 12.0, "7d": 35.0},
+            "resets": {"5h": now + 3600, "7d": now + 86400},
+            "labels": {"5h": "5h 한도", "7d": "주간 한도"},
+            "available": True,
+            "stale": False,
+        }
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            codex_usage, "snapshot", return_value=fake_codex
+        ):
+            mon = AIUsageMonitor()
+            snap = mon.scan(
+                claude_dir=str(Path(td) / ".claude"),
+                codex_dir=str(Path(td) / ".codex"),
+                gemini_dir=str(Path(td) / ".gemini"),
+                now_ts=now,
+                include_agy=False,
+                include_claude_oauth=False,
+                include_codex_rpc=True,
+            )
+            self.assertEqual(snap.codex.rate_limit_source, "codex_rpc")
+            self.assertAlmostEqual(snap.codex.remaining_5h_percent(3_000_000), 88.0, places=2)
+            self.assertAlmostEqual(snap.codex.remaining_7d_percent(30_000_000), 65.0, places=2)
+            self.assertAlmostEqual(snap.codex.rate_limit_resets_at, now + 3600, places=1)
+            self.assertAlmostEqual(snap.codex.rate_limit_7d_resets_at, now + 86400, places=1)
 
 
 if __name__ == "__main__":
